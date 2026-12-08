@@ -34,6 +34,7 @@ class AudioPlayer(private val context: Context) {
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
+    private var replayGainEnabled: Boolean = true
 
     init {
         // Pre-connect so the controller is already ready when the user taps play.
@@ -80,7 +81,7 @@ class AudioPlayer(private val context: Context) {
         else 1.0f
 
     private fun effectiveVolume(baseVolume: Float, gain: Float): Float =
-        (baseVolume * gain).coerceIn(0f, 1f)
+        (baseVolume * if (replayGainEnabled) gain else 1.0f).coerceIn(0f, 1f)
 
     private fun attachListeners(playerId: String, session: AudioSession) {
         val player = session.player ?: return
@@ -111,7 +112,8 @@ class AudioPlayer(private val context: Context) {
                     Player.STATE_ENDED -> scope.launch {
                         // Keep the session and listener attached so MediaSession-originated
                         // restarts still report state, track changes, and completion.
-                        if (sessions[playerId] === session && !session.finishedNotified) {
+                        // Ignore outgoing-track completion while a crossfade swap is pending.
+                        if (sessions[playerId] === session && !session.awaitingSwap && !session.finishedNotified) {
                             session.finishedNotified = true
                             listener?.onPlaybackFinished(playerId)
                         }
@@ -126,6 +128,7 @@ class AudioPlayer(private val context: Context) {
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (session.awaitingSwap) return
                 val p = session.player ?: return
                 val queueIds = session.queueTrackIds ?: return
                 val idx = p.currentMediaItemIndex
@@ -263,22 +266,26 @@ class AudioPlayer(private val context: Context) {
         val session = sessions[playerId] ?: return
         val posMs = (positionSeconds * 1000).toLong()
         val p = session.player
-        if (p != null) p.seekTo(posMs)
+        if (p != null && !session.awaitingSwap) p.seekTo(posMs)
         else session.pendingCommands.add { it.seekTo(posMs) }
     }
 
     fun setVolume(playerId: String, volume: Float) {
         val session = sessions[playerId] ?: return
         session.baseVolume = volume.coerceIn(0f, 1f)
-        session.player?.volume = effectiveVolume(session.baseVolume, session.replayGainFactor)
+        if (!session.crossfading) {
+            session.player?.volume = effectiveVolume(session.baseVolume, session.replayGainFactor)
+        }
     }
 
     fun getVolume(playerId: String): Float = sessions[playerId]?.baseVolume ?: 1f
 
     fun setReplayGainEnabled(enabled: Boolean) {
+        replayGainEnabled = enabled
         sessions.values.forEach { session ->
-            val factor = if (enabled) session.replayGainFactor else 1.0f
-            session.player?.volume = effectiveVolume(session.baseVolume, factor)
+            if (!session.crossfading) {
+                session.player?.volume = effectiveVolume(session.baseVolume, session.replayGainFactor)
+            }
         }
     }
 
@@ -292,16 +299,23 @@ class AudioPlayer(private val context: Context) {
         }
     }
 
-    fun getPosition(playerId: String): Double =
-        (sessions[playerId]?.player?.currentPosition ?: 0L) / 1000.0
+    fun getPosition(playerId: String): Double {
+        val session = sessions[playerId] ?: return 0.0
+        if (session.awaitingSwap) return 0.0
+        return (session.player?.currentPosition ?: 0L) / 1000.0
+    }
 
     fun getDuration(playerId: String): Double? {
-        val dur = sessions[playerId]?.player?.duration ?: return null
+        val session = sessions[playerId] ?: return null
+        if (session.awaitingSwap) return null
+        val dur = session.player?.duration ?: return null
         return if (dur != C.TIME_UNSET && dur > 0) dur / 1000.0 else null
     }
 
     fun isFinished(playerId: String): Boolean {
-        val p = sessions[playerId]?.player ?: return true
+        val session = sessions[playerId] ?: return true
+        if (session.awaitingSwap) return false
+        val p = session.player ?: return true
         return p.playbackState == Player.STATE_ENDED
     }
 
@@ -352,14 +366,14 @@ class AudioPlayer(private val context: Context) {
     fun skipToNext(playerId: String) {
         val session = sessions[playerId] ?: return
         val p = session.player
-        if (p != null) p.seekToNextMediaItem()
+        if (p != null && !session.awaitingSwap) p.seekToNextMediaItem()
         else session.pendingCommands.add { it.seekToNextMediaItem() }
     }
 
     fun skipToPrevious(playerId: String) {
         val session = sessions[playerId] ?: return
         val p = session.player
-        if (p != null) p.seekToPreviousMediaItem()
+        if (p != null && !session.awaitingSwap) p.seekToPreviousMediaItem()
         else session.pendingCommands.add { it.seekToPreviousMediaItem() }
     }
 
@@ -369,14 +383,14 @@ class AudioPlayer(private val context: Context) {
         session.queueReplayGainFactors = (session.queueReplayGainFactors ?: emptyList()) + gainFactor(track.replayGainDb)
         val item = buildMediaItem(track.streamUrl, track.title, track.artist)
         val p = session.player
-        if (p != null) p.addMediaItem(item)
+        if (p != null && !session.awaitingSwap) p.addMediaItem(item)
         else session.pendingCommands.add { it.addMediaItem(item) }
     }
 
     fun skipToIndex(playerId: String, index: Int) {
         val session = sessions[playerId] ?: return
         val p = session.player
-        if (p != null) p.seekTo(index, 0L)
+        if (p != null && !session.awaitingSwap) p.seekTo(index, 0L)
         else session.pendingCommands.add { it.seekTo(index, 0L) }
     }
 
@@ -407,6 +421,7 @@ class AudioPlayer(private val context: Context) {
             baseVolume = targetVolume.coerceIn(0f, 1f),
             replayGainFactor = oldSession?.replayGainFactor ?: gain,
             crossfading = true,
+            awaitingSwap = true,
         )
         detachSession(oldPlayerId, stopPlayback = false)
         sessions[newPlayerId] = newSession
@@ -432,9 +447,9 @@ class AudioPlayer(private val context: Context) {
 
             newSession.fadeJob = scope.launch {
                 for (step in 0 until halfSteps) {
-                    if (newSession.pausedDuringFade) break
+                    if (newSession.pausedDuringFade || player.playbackState == Player.STATE_ENDED) break
                     delay(stepMs)
-                    if (newSession.pausedDuringFade) break
+                    if (newSession.pausedDuringFade || player.playbackState == Player.STATE_ENDED) break
                     val progress = (step + 1).toFloat() / halfSteps
                     player.volume = (startVol * curveGain(1f - progress)).coerceIn(0f, 1f)
                 }
@@ -442,7 +457,10 @@ class AudioPlayer(private val context: Context) {
                 player.setMediaItem(buildMediaItem(streamUrl, title, artist))
                 newSession.currentTrackId = trackId
                 newSession.replayGainFactor = gain
+                newSession.awaitingSwap = false
                 player.prepare()
+                newSession.pendingCommands.forEach { it(player) }
+                newSession.pendingCommands.clear()
 
                 if (newSession.pausedDuringFade || !newSession.pendingPlayWhenReady) {
                     player.volume = effectiveVolume(newSession.baseVolume, gain)
@@ -501,6 +519,7 @@ private data class AudioSession(
     var cancelled: Boolean = false,
     var finishedNotified: Boolean = false,
     var crossfading: Boolean = false,
+    var awaitingSwap: Boolean = false,
     var pausedDuringFade: Boolean = false,
     val pendingCommands: MutableList<(Player) -> Unit> = mutableListOf(),
 )

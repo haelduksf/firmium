@@ -6,10 +6,10 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
-import androidx.media3.common.MediaMetadata
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.*
@@ -50,13 +50,13 @@ class AudioPlayer(private val context: Context) {
                 controller = future.get()
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to connect MediaController", e)
-                controllerFuture = null
+                if (controllerFuture === future) controllerFuture = null
             }
         }, ContextCompat.getMainExecutor(context))
         return future
     }
 
-    private fun withPlayer(block: (Player) -> Unit) {
+    private fun withPlayer(onError: (() -> Unit)? = null, block: (Player) -> Unit) {
         controller?.let {
             block(it)
             return
@@ -69,6 +69,8 @@ class AudioPlayer(private val context: Context) {
                 block(player)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to connect MediaController", e)
+                if (controllerFuture === future) controllerFuture = null
+                onError?.invoke()
             }
         }, ContextCompat.getMainExecutor(context))
     }
@@ -77,22 +79,40 @@ class AudioPlayer(private val context: Context) {
         if (gainDb != null) (10.0.pow(gainDb / 20.0)).toFloat().coerceIn(0.01f, 4.0f)
         else 1.0f
 
+    private fun effectiveVolume(baseVolume: Float, gain: Float): Float =
+        (baseVolume * gain).coerceIn(0f, 1f)
+
     private fun attachListeners(playerId: String, session: AudioSession) {
+        val player = session.player ?: return
         val playerListener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) session.finishedNotified = false
+                val p = session.player ?: return
                 val state = if (isPlaying) "playing"
-                else if (session.player.playbackState == Player.STATE_READY) "paused"
+                else if (p.playbackState == Player.STATE_READY) "paused"
                 else return
                 listener?.onStateChanged(playerId, state)
             }
 
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (session.crossfading) {
+                    session.pausedDuringFade = !playWhenReady
+                }
+            }
+
             override fun onPlaybackStateChanged(state: Int) {
                 when (state) {
-                    Player.STATE_BUFFERING -> listener?.onStateChanged(playerId, "loading")
+                    Player.STATE_BUFFERING -> {
+                        session.finishedNotified = false
+                        listener?.onStateChanged(playerId, "loading")
+                    }
+                    Player.STATE_READY -> session.finishedNotified = false
                     Player.STATE_IDLE -> listener?.onStateChanged(playerId, "stopped")
                     Player.STATE_ENDED -> scope.launch {
-                        if (sessions.remove(playerId) != null) {
-                            session.playerListener?.let { session.player.removeListener(it) }
+                        // Keep the session and listener attached so MediaSession-originated
+                        // restarts still report state, track changes, and completion.
+                        if (sessions[playerId] === session && !session.finishedNotified) {
+                            session.finishedNotified = true
                             listener?.onPlaybackFinished(playerId)
                         }
                     }
@@ -106,8 +126,9 @@ class AudioPlayer(private val context: Context) {
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                val p = session.player ?: return
                 val queueIds = session.queueTrackIds ?: return
-                val idx = session.player.currentMediaItemIndex
+                val idx = p.currentMediaItemIndex
                 val newTrackId = queueIds.getOrNull(idx) ?: return
                 val previousTrackId = session.currentTrackId
                 val wasNaturalCompletion = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO
@@ -115,23 +136,27 @@ class AudioPlayer(private val context: Context) {
                 session.currentQueueIndex = idx
                 val newGain = session.queueReplayGainFactors?.getOrNull(idx) ?: 1.0f
                 session.replayGainFactor = newGain
-                session.player.volume = session.baseVolume * newGain
+                p.volume = effectiveVolume(session.baseVolume, newGain)
                 listener?.onTrackChanged(playerId, newTrackId, idx, previousTrackId, wasNaturalCompletion)
             }
         }
         session.playerListener = playerListener
-        session.player.addListener(playerListener)
+        player.addListener(playerListener)
     }
 
     private fun detachSession(playerId: String, stopPlayback: Boolean) {
         sessions.remove(playerId)?.let { s ->
+            s.cancelled = true
+            s.pendingCommands.clear()
             s.fadeJob?.cancel()
-            s.playerListener?.let { s.player.removeListener(it) }
+            val p = s.player
+            s.playerListener?.let { p?.removeListener(it) }
             if (stopPlayback) {
-                s.player.stop()
+                p?.stop()
             }
         }
     }
+
     private fun buildMediaItem(streamUrl: String, title: String?, artist: String?): MediaItem =
         MediaItem.Builder()
             .setUri(streamUrl)
@@ -145,54 +170,85 @@ class AudioPlayer(private val context: Context) {
 
     // ── Playback commands ──────────────────────────────────────────────────────
 
-    fun play(streamUrl: String,
-         trackId: String,
-         replayGainDb: Float? = null,
-         title: String? = null,
-         artist: String? = null,
-         ): String {
+    fun play(
+        streamUrl: String,
+        trackId: String,
+        replayGainDb: Float? = null,
+        title: String? = null,
+        artist: String? = null,
+    ): String {
         sessions.keys.toList().forEach { detachSession(it, stopPlayback = false) }
         val playerId = UUID.randomUUID().toString()
-        withPlayer { player ->
-            val gain = gainFactor(replayGainDb)
-            player.volume = gain
-            val session = AudioSession(player, trackId, 1.0f, gain)
-            sessions[playerId] = session
-            attachListeners(playerId, session)
-            player.setMediaItem(MediaItem.fromUri(streamUrl))
-            player.prepare()
-            player.playWhenReady = true
+        val gain = gainFactor(replayGainDb)
+        val session = AudioSession(
+            currentTrackId = trackId,
+            baseVolume = 1.0f,
+            replayGainFactor = gain,
+        )
+        sessions[playerId] = session
+        withPlayer(onError = {
+            if (sessions.remove(playerId, session)) {
+                listener?.onStateChanged(playerId, "stopped")
+            }
+        }) { player ->
+            if (session.cancelled || sessions[playerId] !== session) return@withPlayer
+            session.player = player
+            player.volume = effectiveVolume(session.baseVolume, gain)
             player.setMediaItem(buildMediaItem(streamUrl, title, artist))
+            player.prepare()
+            attachListeners(playerId, session)
+            session.pendingCommands.forEach { it(player) }
+            session.pendingCommands.clear()
+            player.playWhenReady = session.pendingPlayWhenReady
+            if (!session.pendingPlayWhenReady) {
+                listener?.onStateChanged(playerId, "paused")
+            }
         }
         return playerId
     }
 
     fun resume(playerId: String) {
         val session = sessions[playerId] ?: return
-        session.player.play()
+        session.pendingPlayWhenReady = true
+        session.pausedDuringFade = false
+        session.player?.play()
     }
 
     fun pause(playerId: String) {
         val session = sessions[playerId] ?: return
+        session.pendingPlayWhenReady = false
+        val p = session.player ?: return
+        if (session.crossfading) {
+            // Let the crossfade coroutine finish the swap in a paused state so
+            // currentTrackId stays aligned with the player's MediaItem.
+            session.pausedDuringFade = true
+            p.pause()
+            return
+        }
         session.fadeJob?.cancel()
         session.fadeJob = scope.launch {
-            val vol = session.player.volume
+            val vol = p.volume.coerceIn(0f, 1f)
             repeat(5) { i ->
-                session.player.volume = vol * (1f - (i + 1) / 5f)
+                p.volume = (vol * (1f - (i + 1) / 5f)).coerceIn(0f, 1f)
                 delay(4)
             }
-            session.player.pause()
-            session.player.volume = vol
+            p.pause()
+            p.volume = vol
         }
     }
 
     fun stop(playerId: String) {
         val session = sessions[playerId] ?: return
+        val p = session.player
+        if (p == null) {
+            detachSession(playerId, stopPlayback = true)
+            return
+        }
         session.fadeJob?.cancel()
         session.fadeJob = scope.launch {
-            val vol = session.player.volume
+            val vol = p.volume.coerceIn(0f, 1f)
             repeat(5) { i ->
-                session.player.volume = vol * (1f - (i + 1) / 5f)
+                p.volume = (vol * (1f - (i + 1) / 5f)).coerceIn(0f, 1f)
                 delay(4)
             }
             detachSession(playerId, stopPlayback = true)
@@ -204,13 +260,17 @@ class AudioPlayer(private val context: Context) {
     }
 
     fun seek(playerId: String, positionSeconds: Double) {
-        sessions[playerId]?.player?.seekTo((positionSeconds * 1000).toLong())
+        val session = sessions[playerId] ?: return
+        val posMs = (positionSeconds * 1000).toLong()
+        val p = session.player
+        if (p != null) p.seekTo(posMs)
+        else session.pendingCommands.add { it.seekTo(posMs) }
     }
 
     fun setVolume(playerId: String, volume: Float) {
         val session = sessions[playerId] ?: return
         session.baseVolume = volume.coerceIn(0f, 1f)
-        session.player.volume = session.baseVolume * session.replayGainFactor
+        session.player?.volume = effectiveVolume(session.baseVolume, session.replayGainFactor)
     }
 
     fun getVolume(playerId: String): Float = sessions[playerId]?.baseVolume ?: 1f
@@ -218,16 +278,16 @@ class AudioPlayer(private val context: Context) {
     fun setReplayGainEnabled(enabled: Boolean) {
         sessions.values.forEach { session ->
             val factor = if (enabled) session.replayGainFactor else 1.0f
-            session.player.volume = session.baseVolume * factor
+            session.player?.volume = effectiveVolume(session.baseVolume, factor)
         }
     }
 
     fun getState(playerId: String): String {
-        val session = sessions[playerId] ?: return "stopped"
+        val p = sessions[playerId]?.player ?: return "stopped"
         return when {
-            session.player.playbackState == Player.STATE_BUFFERING -> "loading"
-            session.player.isPlaying -> "playing"
-            session.player.playbackState == Player.STATE_ENDED -> "stopped"
+            p.playbackState == Player.STATE_BUFFERING -> "loading"
+            p.isPlaying -> "playing"
+            p.playbackState == Player.STATE_ENDED -> "stopped"
             else -> "paused"
         }
     }
@@ -241,8 +301,8 @@ class AudioPlayer(private val context: Context) {
     }
 
     fun isFinished(playerId: String): Boolean {
-        val session = sessions[playerId] ?: return true
-        return session.player.playbackState == Player.STATE_ENDED
+        val p = sessions[playerId]?.player ?: return true
+        return p.playbackState == Player.STATE_ENDED
     }
 
     // ── Queue mode (single ExoPlayer with full playlist) ──────────────────────
@@ -254,48 +314,70 @@ class AudioPlayer(private val context: Context) {
     ): String {
         sessions.keys.toList().forEach { detachSession(it, stopPlayback = false) }
         val playerId = UUID.randomUUID().toString()
-        withPlayer { player ->
-            val gainFactors = tracks.map { gainFactor(it.replayGainDb) }
-            val idx = startIndex.coerceIn(0, (tracks.size - 1).coerceAtLeast(0))
-            val initialGain = gainFactors.getOrElse(idx) { 1.0f }
-            player.volume = volume * initialGain
+        val gainFactors = tracks.map { gainFactor(it.replayGainDb) }
+        val idx = startIndex.coerceIn(0, (tracks.size - 1).coerceAtLeast(0))
+        val initialGain = gainFactors.getOrElse(idx) { 1.0f }
 
-            val session = AudioSession(
-                player = player,
-                currentTrackId = tracks.getOrNull(idx)?.trackId ?: "",
-                baseVolume = volume,
-                replayGainFactor = initialGain,
-                queueTrackIds = tracks.map { it.trackId },
-                queueReplayGainFactors = gainFactors,
-                currentQueueIndex = idx,
-            )
-            sessions[playerId] = session
-            attachListeners(playerId, session)
+        val session = AudioSession(
+            currentTrackId = tracks.getOrNull(idx)?.trackId ?: "",
+            baseVolume = volume.coerceIn(0f, 1f),
+            replayGainFactor = initialGain,
+            queueTrackIds = tracks.map { it.trackId },
+            queueReplayGainFactors = gainFactors,
+            currentQueueIndex = idx,
+        )
+        sessions[playerId] = session
 
+        withPlayer(onError = {
+            if (sessions.remove(playerId, session)) {
+                listener?.onStateChanged(playerId, "stopped")
+            }
+        }) { player ->
+            if (session.cancelled || sessions[playerId] !== session) return@withPlayer
+            session.player = player
+            player.volume = effectiveVolume(session.baseVolume, initialGain)
             player.setMediaItems(tracks.map { buildMediaItem(it.streamUrl, it.title, it.artist) }, idx, 0L)
             player.prepare()
-            player.playWhenReady = true
+            attachListeners(playerId, session)
+            session.pendingCommands.forEach { it(player) }
+            session.pendingCommands.clear()
+            player.playWhenReady = session.pendingPlayWhenReady
+            if (!session.pendingPlayWhenReady) {
+                listener?.onStateChanged(playerId, "paused")
+            }
         }
         return playerId
     }
 
     fun skipToNext(playerId: String) {
-        sessions[playerId]?.player?.seekToNextMediaItem()
+        val session = sessions[playerId] ?: return
+        val p = session.player
+        if (p != null) p.seekToNextMediaItem()
+        else session.pendingCommands.add { it.seekToNextMediaItem() }
     }
 
     fun skipToPrevious(playerId: String) {
-        sessions[playerId]?.player?.seekToPreviousMediaItem()
+        val session = sessions[playerId] ?: return
+        val p = session.player
+        if (p != null) p.seekToPreviousMediaItem()
+        else session.pendingCommands.add { it.seekToPreviousMediaItem() }
     }
 
     fun appendToQueue(playerId: String, track: QueueTrack) {
         val session = sessions[playerId] ?: return
-        session.player.addMediaItem(buildMediaItem(track.streamUrl, track.title, track.artist))
         session.queueTrackIds = (session.queueTrackIds ?: emptyList()) + track.trackId
         session.queueReplayGainFactors = (session.queueReplayGainFactors ?: emptyList()) + gainFactor(track.replayGainDb)
+        val item = buildMediaItem(track.streamUrl, track.title, track.artist)
+        val p = session.player
+        if (p != null) p.addMediaItem(item)
+        else session.pendingCommands.add { it.addMediaItem(item) }
     }
 
     fun skipToIndex(playerId: String, index: Int) {
-        sessions[playerId]?.player?.seekTo(index, 0L)
+        val session = sessions[playerId] ?: return
+        val p = session.player
+        if (p != null) p.seekTo(index, 0L)
+        else session.pendingCommands.add { it.seekTo(index, 0L) }
     }
 
     fun getQueueIndex(playerId: String): Pair<Int, String>? {
@@ -317,36 +399,71 @@ class AudioPlayer(private val context: Context) {
         artist: String? = null,
     ): String {
         val newPlayerId = UUID.randomUUID().toString()
-        withPlayer { player ->
-            val gain = gainFactor(replayGainDb)
+        val oldSession = sessions[oldPlayerId]
+        val gain = gainFactor(replayGainDb)
+        val newSession = AudioSession(
+            // Preserve outgoing track identity until setMediaItem() swaps to the new track.
+            currentTrackId = oldSession?.currentTrackId ?: trackId,
+            baseVolume = targetVolume.coerceIn(0f, 1f),
+            replayGainFactor = oldSession?.replayGainFactor ?: gain,
+            crossfading = true,
+        )
+        detachSession(oldPlayerId, stopPlayback = false)
+        sessions[newPlayerId] = newSession
+
+        withPlayer(onError = {
+            if (sessions.remove(newPlayerId, newSession)) {
+                listener?.onStateChanged(newPlayerId, "stopped")
+            }
+        }) { player ->
+            if (newSession.cancelled || sessions[newPlayerId] !== newSession) return@withPlayer
+            newSession.player = player
+            attachListeners(newPlayerId, newSession)
+
             val halfSteps = 12
             val stepMs = (fadeDurationMs / (halfSteps * 2)).coerceAtLeast(30)
             val logarithmic = curve == "logarithmic"
             fun curveGain(t: Float): Float = if (logarithmic) 10f.pow((t - 1f) * 2f) else t
 
-            val startVol = player.volume
-            detachSession(oldPlayerId, stopPlayback = false)
-
-            val newSession = AudioSession(player, trackId, targetVolume, gain)
-            sessions[newPlayerId] = newSession
-            attachListeners(newPlayerId, newSession)
+            val startVol = player.volume.coerceIn(0f, 1f)
+            if (!newSession.pendingPlayWhenReady) {
+                newSession.pausedDuringFade = true
+            }
 
             newSession.fadeJob = scope.launch {
-                repeat(halfSteps) { step ->
+                for (step in 0 until halfSteps) {
+                    if (newSession.pausedDuringFade) break
                     delay(stepMs)
+                    if (newSession.pausedDuringFade) break
                     val progress = (step + 1).toFloat() / halfSteps
-                    player.volume = (startVol * curveGain(1f - progress)).coerceAtLeast(0f)
+                    player.volume = (startVol * curveGain(1f - progress)).coerceIn(0f, 1f)
                 }
 
                 player.setMediaItem(buildMediaItem(streamUrl, title, artist))
+                newSession.currentTrackId = trackId
+                newSession.replayGainFactor = gain
                 player.prepare()
+
+                if (newSession.pausedDuringFade || !newSession.pendingPlayWhenReady) {
+                    player.volume = effectiveVolume(newSession.baseVolume, gain)
+                    player.playWhenReady = false
+                    newSession.crossfading = false
+                    return@launch
+                }
+
+                player.volume = 0f
                 player.playWhenReady = true
 
-                repeat(halfSteps) { step ->
+                for (step in 0 until halfSteps) {
                     delay(stepMs)
+                    if (newSession.pausedDuringFade) {
+                        player.volume = effectiveVolume(newSession.baseVolume, gain)
+                        break
+                    }
                     val progress = (step + 1).toFloat() / halfSteps
-                    player.volume = targetVolume * curveGain(progress) * gain
+                    player.volume = effectiveVolume(newSession.baseVolume * curveGain(progress), gain)
                 }
+                newSession.crossfading = false
             }
         }
         return newPlayerId
@@ -371,7 +488,7 @@ data class QueueTrack(
 )
 
 private data class AudioSession(
-    val player: Player,
+    var player: Player? = null,
     var currentTrackId: String,
     var baseVolume: Float = 1.0f,
     var replayGainFactor: Float = 1.0f,
@@ -380,4 +497,10 @@ private data class AudioSession(
     var queueTrackIds: List<String>? = null,
     var queueReplayGainFactors: List<Float>? = null,
     var currentQueueIndex: Int = 0,
+    var pendingPlayWhenReady: Boolean = true,
+    var cancelled: Boolean = false,
+    var finishedNotified: Boolean = false,
+    var crossfading: Boolean = false,
+    var pausedDuringFade: Boolean = false,
+    val pendingCommands: MutableList<(Player) -> Unit> = mutableListOf(),
 )

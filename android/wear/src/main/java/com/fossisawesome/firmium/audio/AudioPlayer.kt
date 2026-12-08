@@ -44,7 +44,16 @@ class AudioPlayer(private val context: Context) {
     private fun ensureController(): ListenableFuture<MediaController> {
         controllerFuture?.let { return it }
         val sessionToken = SessionToken(context, ComponentName(context, WatchNowPlayingService::class.java))
-        val future = MediaController.Builder(context, sessionToken).buildAsync()
+        val future = MediaController.Builder(context, sessionToken)
+            .setListener(object : MediaController.Listener {
+                override fun onDisconnected(disconnected: MediaController) {
+                    if (controller === disconnected) {
+                        controller = null
+                        controllerFuture = null
+                    }
+                }
+            })
+            .buildAsync()
         controllerFuture = future
         future.addListener({
             try {
@@ -58,9 +67,13 @@ class AudioPlayer(private val context: Context) {
     }
 
     private fun withPlayer(onError: (() -> Unit)? = null, block: (Player) -> Unit) {
-        controller?.let {
+        controller?.takeIf { it.isConnected }?.let {
             block(it)
             return
+        }
+        if (controller != null) {
+            controller = null
+            controllerFuture = null
         }
         val future = ensureController()
         future.addListener({
@@ -98,17 +111,21 @@ class AudioPlayer(private val context: Context) {
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (session.crossfading) {
                     session.pausedDuringFade = !playWhenReady
+                    session.pendingPlayWhenReady = playWhenReady
                 }
             }
 
             override fun onPlaybackStateChanged(state: Int) {
                 when (state) {
                     Player.STATE_BUFFERING -> {
+                        if (session.awaitingSwap) return
                         session.finishedNotified = false
                         listener?.onStateChanged(playerId, "loading")
                     }
                     Player.STATE_READY -> session.finishedNotified = false
-                    Player.STATE_IDLE -> listener?.onStateChanged(playerId, "stopped")
+                    Player.STATE_IDLE -> {
+                        if (!session.awaitingSwap) listener?.onStateChanged(playerId, "stopped")
+                    }
                     Player.STATE_ENDED -> scope.launch {
                         // Keep the session and listener attached so MediaSession-originated
                         // restarts still report state, track changes, and completion.
@@ -123,6 +140,7 @@ class AudioPlayer(private val context: Context) {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (session.awaitingSwap) return
                 Log.e(TAG, "ExoPlayer error: ${error.errorCodeName} (${error.errorCode})", error)
                 listener?.onStateChanged(playerId, "stopped")
             }
@@ -151,11 +169,15 @@ class AudioPlayer(private val context: Context) {
         sessions.remove(playerId)?.let { s ->
             s.cancelled = true
             s.pendingCommands.clear()
+            val wasFading = s.fadeJob?.isActive == true
             s.fadeJob?.cancel()
             val p = s.player
             s.playerListener?.let { p?.removeListener(it) }
             if (stopPlayback) {
                 p?.stop()
+            } else if (wasFading) {
+                // Restore target volume if UI teardown cancels a fade mid-ramp.
+                p?.volume = effectiveVolume(s.baseVolume, s.replayGainFactor)
             }
         }
     }
@@ -214,6 +236,10 @@ class AudioPlayer(private val context: Context) {
         val session = sessions[playerId] ?: return
         session.pendingPlayWhenReady = true
         session.pausedDuringFade = false
+        if (!session.crossfading) {
+            session.fadeJob?.cancel()
+            session.player?.volume = effectiveVolume(session.baseVolume, session.replayGainFactor)
+        }
         session.player?.play()
     }
 
@@ -230,13 +256,14 @@ class AudioPlayer(private val context: Context) {
         }
         session.fadeJob?.cancel()
         session.fadeJob = scope.launch {
-            val vol = p.volume.coerceIn(0f, 1f)
+            val targetVol = effectiveVolume(session.baseVolume, session.replayGainFactor)
+            val startVol = p.volume.coerceIn(0f, 1f)
             repeat(5) { i ->
-                p.volume = (vol * (1f - (i + 1) / 5f)).coerceIn(0f, 1f)
+                p.volume = (startVol * (1f - (i + 1) / 5f)).coerceIn(0f, 1f)
                 delay(4)
             }
             p.pause()
-            p.volume = vol
+            p.volume = targetVol
         }
     }
 
@@ -472,14 +499,18 @@ class AudioPlayer(private val context: Context) {
                 player.volume = 0f
                 player.playWhenReady = true
 
+                fun outgoingDone() =
+                    newSession.pausedDuringFade ||
+                            player.mediaItemCount == 0 ||
+                            player.playbackState == Player.STATE_IDLE ||
+                            player.playbackState == Player.STATE_ENDED
+
                 for (step in 0 until halfSteps) {
+                    if (outgoingDone()) break
                     delay(stepMs)
-                    if (newSession.pausedDuringFade) {
-                        player.volume = effectiveVolume(newSession.baseVolume, gain)
-                        break
-                    }
+                    if (outgoingDone()) break
                     val progress = (step + 1).toFloat() / halfSteps
-                    player.volume = effectiveVolume(newSession.baseVolume * curveGain(progress), gain)
+                    player.volume = (startVol * curveGain(1f - progress)).coerceIn(0f, 1f)
                 }
                 newSession.crossfading = false
             }

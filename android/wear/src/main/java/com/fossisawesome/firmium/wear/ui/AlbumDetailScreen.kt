@@ -1,5 +1,6 @@
 package com.fossisawesome.firmium.wear.ui
 
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -54,7 +55,7 @@ fun AlbumDetailScreen(app: FirmiumWearApplication, navController: NavController,
             is UiState.Error -> item { Text(state.message) }
             is UiState.Success -> {
                 val a = state.data
-                item { ListHeader { Text(a.name) } }
+                item { ListHeader { Text(a.name, maxLines = 1, modifier = Modifier.basicMarquee()) } }
                 item {
                     Chip(
                         onClick = {
@@ -82,8 +83,8 @@ fun AlbumDetailScreen(app: FirmiumWearApplication, navController: NavController,
                                 app.playbackController.playAt(a.tracks, index)
                                 navController.navigate("nowPlaying")
                             },
-                            label = { Text(track.title, maxLines = 1) },
-                            secondaryLabel = { Text(track.displayArtist ?: track.artist, maxLines = 1) },
+                            label = { Text(track.title, maxLines = 1, modifier = Modifier.basicMarquee()) },
+                            secondaryLabel = { Text(track.displayArtist ?: track.artist, maxLines = 1, modifier = Modifier.basicMarquee()) },
                             colors = ChipDefaults.secondaryChipColors(),
                             modifier = Modifier.weight(1f),
                         )

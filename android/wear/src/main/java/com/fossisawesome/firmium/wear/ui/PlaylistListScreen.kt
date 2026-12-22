@@ -1,5 +1,6 @@
 package com.fossisawesome.firmium.wear.ui
 
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
@@ -36,7 +37,7 @@ fun PlaylistListScreen(app: FirmiumWearApplication, navController: NavController
             is UiState.Success -> items(state.data) { playlist ->
                 Chip(
                     onClick = { navController.navigate("playlist/${playlist.id}") },
-                    label = { Text(playlist.name, maxLines = 1) },
+                    label = { Text(playlist.name, maxLines = 1, modifier = Modifier.basicMarquee()) },
                     secondaryLabel = { Text("${playlist.songCount} tracks") },
                     icon = {
                         WatchCoverImage(

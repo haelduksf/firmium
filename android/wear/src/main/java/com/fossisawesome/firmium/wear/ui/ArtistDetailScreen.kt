@@ -1,5 +1,6 @@
 package com.fossisawesome.firmium.wear.ui
 
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
@@ -34,11 +35,11 @@ fun ArtistDetailScreen(app: FirmiumWearApplication, navController: NavController
             is UiState.Loading -> item { CircularProgressIndicator() }
             is UiState.Error -> item { Text(state.message) }
             is UiState.Success -> {
-                item { ListHeader { Text(state.data.artistName) } }
+                item { ListHeader { Text(state.data.artistName, maxLines = 1, modifier = Modifier.basicMarquee()) } }
                 items(state.data.albums) { album ->
                     Chip(
                         onClick = { navController.navigate("album/${album.id}") },
-                        label = { Text(album.name, maxLines = 1) },
+                        label = { Text(album.name, maxLines = 1, modifier = Modifier.basicMarquee()) },
                         secondaryLabel = { Text(album.year?.toString() ?: album.releaseType) },
                         icon = {
                             WatchCoverImage(

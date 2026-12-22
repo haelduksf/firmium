@@ -1,6 +1,7 @@
 package com.fossisawesome.firmium.wear
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,7 +36,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.LaunchedEffect
 import androidx.wear.compose.material.Button
@@ -104,16 +104,16 @@ private fun NowPlaying(state: WatchState, client: WearPlaybackClient) {
             text = state.title,
             style = MaterialTheme.typography.title3,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,
+            modifier = Modifier.basicMarquee(),
         )
         Text(
             text = state.artist,
             style = MaterialTheme.typography.caption1,
             color = MaterialTheme.colors.onSurfaceVariant,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,
+            modifier = Modifier.basicMarquee(),
         )
 
         Spacer(Modifier.height(8.dp))

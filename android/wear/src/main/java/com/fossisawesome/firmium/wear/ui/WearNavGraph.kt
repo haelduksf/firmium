@@ -74,6 +74,7 @@ fun WearNavGraph(client: WearPlaybackClient) {
             AlbumDetailScreen(app, navController, albumId)
         }
         composable("playlists") { PlaylistListScreen(app, navController) }
+        composable("randomAlbums") { RandomAlbumsScreen(app, navController) }
         composable(
             "playlist/{playlistId}",
             arguments = listOf(navArgument("playlistId") { type = NavType.StringType }),

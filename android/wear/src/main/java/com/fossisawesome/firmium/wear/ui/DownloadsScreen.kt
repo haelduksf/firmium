@@ -1,5 +1,6 @@
 package com.fossisawesome.firmium.wear.ui
 
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -47,8 +48,8 @@ fun DownloadsScreen(app: FirmiumWearApplication) {
             Row(modifier = Modifier.fillMaxWidth()) {
                 Chip(
                     onClick = { app.playbackController.playAt(listOf(song), 0) },
-                    label = { Text(song.title, maxLines = 1) },
-                    secondaryLabel = { Text(song.displayArtist ?: song.artist, maxLines = 1) },
+                    label = { Text(song.title, maxLines = 1, modifier = Modifier.basicMarquee()) },
+                    secondaryLabel = { Text(song.displayArtist ?: song.artist, maxLines = 1, modifier = Modifier.basicMarquee()) },
                     colors = ChipDefaults.secondaryChipColors(),
                     modifier = Modifier.weight(1f),
                 )

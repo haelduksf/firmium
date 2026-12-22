@@ -1,5 +1,6 @@
 package com.fossisawesome.firmium.wear.ui
 
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material.icons.Icons
@@ -7,6 +8,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Watch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -57,6 +59,15 @@ fun HomeScreen(app: FirmiumWearApplication, navController: NavController) {
         }
         item {
             Chip(
+                onClick = { navController.navigate("randomAlbums") },
+                label = { Text("Random Albums") },
+                icon = { Icon(Icons.Filled.Shuffle, contentDescription = null) },
+                colors = ChipDefaults.secondaryChipColors(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        item {
+            Chip(
                 onClick = { navController.navigate("search") },
                 label = { Text("Search") },
                 icon = { Icon(Icons.Filled.Search, contentDescription = null) },
@@ -89,8 +100,8 @@ fun HomeScreen(app: FirmiumWearApplication, navController: NavController) {
             is UiState.Success -> items(state.data) { album ->
                 Chip(
                     onClick = { navController.navigate("album/${album.id}") },
-                    label = { Text(album.name, maxLines = 1) },
-                    secondaryLabel = { Text(album.artist, maxLines = 1) },
+                    label = { Text(album.name, maxLines = 1, modifier = Modifier.basicMarquee()) },
+                    secondaryLabel = { Text(album.artist, maxLines = 1, modifier = Modifier.basicMarquee()) },
                     icon = {
                         WatchCoverImage(
                             url = app.authManager.safeCoverArtUrl(album.coverArt, 64),

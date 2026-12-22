@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Common words stripped from outgoing search3 queries (when other terms remain)
+    and ignored during fallback matching if no exact all-term match exists.
+
+    To customize for another language, add a copy in values-<lang>/search_stopwords.xml
+    (for example, values-es/search_stopwords.xml) with that language's stopwords.
+-->
+<resources>
+    <string-array name="search_stopwords">
+        <item>the</item>
+        <item>a</item>
+        <item>an</item>
+        <item>of</item>
+        <item>in</item>
+        <item>on</item>
+        <item>at</item>
+        <item>to</item>
+        <item>for</item>
+        <item>and</item>
+        <item>or</item>
+        <item>by</item>
+        <item>with</item>
+    </string-array>
+</resources>

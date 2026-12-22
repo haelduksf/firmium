@@ -3,6 +3,7 @@ package com.fossisawesome.firmium.wear.ui
 import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
@@ -22,13 +23,16 @@ import androidx.wear.compose.material.CircularProgressIndicator
 import androidx.wear.compose.material.ListHeader
 import androidx.wear.compose.material.Text
 import androidx.wear.input.RemoteInputIntentHelper
+import androidx.compose.ui.platform.LocalContext
 import com.fossisawesome.firmium.data.api.ApiClient
 import com.fossisawesome.firmium.wear.FirmiumWearApplication
+import com.fossisawesome.firmium.wear.R
 
 private const val SEARCH_INPUT_KEY = "firmium_search_query"
 
 @Composable
 fun SearchScreen(app: FirmiumWearApplication, navController: NavController) {
+    val context = LocalContext.current
     var query by remember { mutableStateOf<String?>(null) }
     var results by remember { mutableStateOf<UiState<ApiClient.SearchResults>?>(null) }
 
@@ -52,23 +56,27 @@ fun SearchScreen(app: FirmiumWearApplication, navController: NavController) {
         val q = query ?: return@LaunchedEffect
         results = UiState.Loading
         results = try {
-            UiState.Success(app.api.search(q))
+            val stopwords = context.resources.getStringArray(R.array.search_stopwords).toSet()
+            UiState.Success(app.api.search(q, stopwords))
         } catch (e: Exception) {
             UiState.Error(e.message ?: "Search failed")
         }
     }
 
     ScalingLazyColumn(modifier = Modifier.fillMaxSize()) {
-        item { ListHeader { Text(query ?: "Search") } }
+        item { ListHeader { Text(query ?: "Search", maxLines = 1, modifier = Modifier.basicMarquee()) } }
         when (val state = results) {
             null -> {}
             is UiState.Loading -> item { CircularProgressIndicator() }
             is UiState.Error -> item { Text(state.message) }
             is UiState.Success -> {
+                if (state.data.artists.isEmpty() && state.data.songs.isEmpty() && state.data.albums.isEmpty()) {
+                    item { Text("No results") }
+                }
                 items(state.data.artists, key = { "artist_${it.id}" }) { artist ->
                     Chip(
                         onClick = { navController.navigate("artist/${artist.id}") },
-                        label = { Text(artist.name, maxLines = 1) },
+                        label = { Text(artist.name, maxLines = 1, modifier = Modifier.basicMarquee()) },
                         colors = ChipDefaults.secondaryChipColors(),
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -79,8 +87,8 @@ fun SearchScreen(app: FirmiumWearApplication, navController: NavController) {
                             app.playbackController.playAt(state.data.songs, state.data.songs.indexOf(song))
                             navController.navigate("nowPlaying")
                         },
-                        label = { Text(song.title, maxLines = 1) },
-                        secondaryLabel = { Text(song.displayArtist ?: song.artist, maxLines = 1) },
+                        label = { Text(song.title, maxLines = 1, modifier = Modifier.basicMarquee()) },
+                        secondaryLabel = { Text(song.displayArtist ?: song.artist, maxLines = 1, modifier = Modifier.basicMarquee()) },
                         colors = ChipDefaults.secondaryChipColors(),
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -88,8 +96,8 @@ fun SearchScreen(app: FirmiumWearApplication, navController: NavController) {
                 items(state.data.albums, key = { "album_${it.id}" }) { album ->
                     Chip(
                         onClick = { navController.navigate("album/${album.id}") },
-                        label = { Text(album.name, maxLines = 1) },
-                        secondaryLabel = { Text(album.artist, maxLines = 1) },
+                        label = { Text(album.name, maxLines = 1, modifier = Modifier.basicMarquee()) },
+                        secondaryLabel = { Text(album.artist, maxLines = 1, modifier = Modifier.basicMarquee()) },
                         colors = ChipDefaults.secondaryChipColors(),
                         modifier = Modifier.fillMaxWidth(),
                     )

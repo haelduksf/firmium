@@ -198,18 +198,22 @@ class ApiClient(private val auth: WatchAuthManager) {
 
     data class SearchResults(val artists: List<Artist>, val songs: List<Song>, val albums: List<Album>)
 
-    suspend fun search(query: String): SearchResults {
+    suspend fun search(
+        query: String,
+        stopwords: Set<String> = emptySet(),
+    ): SearchResults {
+        val serverQuery = buildServerSearchQuery(query, stopwords)
         val data = fetch("search3", mapOf(
-            "query" to query,
-            "albumCount" to "40",
-            "songCount" to "100",
-            "artistCount" to "40",
+            "query" to serverQuery,
+            "albumCount" to "100",
+            "songCount" to "200",
+            "artistCount" to "100",
         ))
         val result = data.getAsJsonObject("searchResult3")
         val artists = result?.getAsJsonArray("artist")?.map { parseArtist(it.asJsonObject) } ?: emptyList()
         val songs = result?.getAsJsonArray("song")?.map { parseSong(it.asJsonObject) } ?: emptyList()
         val albums = result?.getAsJsonArray("album")?.map { parseAlbum(it.asJsonObject) } ?: emptyList()
-        return SearchResults(artists, songs, albums)
+        return filterAndRankSearchResults(query, artists, songs, albums, stopwords)
     }
 
     // ── Playlists ──────────────────────────────────────────────────────────────
@@ -661,3 +665,119 @@ class ApiClient(private val auth: WatchAuthManager) {
 }
 
 class SessionExpiredException : Exception("Session expired")
+
+private val SEARCH_NON_WORD_REGEX = Regex("[^\\p{L}\\p{N}]+")
+
+private fun normalizeSearchText(text: String): String =
+    text.lowercase().replace(SEARCH_NON_WORD_REGEX, " ").trim()
+
+private fun tokenizeSearchText(normalized: String): List<String> =
+    if (normalized.isEmpty()) emptyList() else normalized.split(' ')
+
+private fun normalizeStopwords(stopwords: Set<String>): Set<String> =
+    stopwords.flatMap { tokenizeSearchText(normalizeSearchText(it)) }.toSet()
+
+// Strips configured stopwords from the outgoing search3 query (only when at least one
+// non-stopword remains) so OR-matching servers like Ampache don't fill the result
+// cap with unrelated matches on words like "the".
+internal fun buildServerSearchQuery(
+    query: String,
+    stopwords: Set<String> = emptySet(),
+): String {
+    val trimmed = query.trim()
+    val normalizedStopwords = normalizeStopwords(stopwords)
+    if (normalizedStopwords.isEmpty()) return trimmed
+    val tokens = tokenizeSearchText(normalizeSearchText(trimmed))
+    val significant = tokens.filter { it !in normalizedStopwords }
+    return if (significant.isNotEmpty() && significant.size < tokens.size) {
+        significant.joinToString(" ")
+    } else {
+        trimmed
+    }
+}
+
+private fun <T> rankSearchMatches(
+    items: List<T>,
+    queryNorm: String,
+    requiredTokens: List<String>,
+    primaryOf: (T) -> String,
+    fieldsOf: (T) -> List<String>,
+): List<T> {
+    if (items.isEmpty() || requiredTokens.isEmpty()) return emptyList()
+    return items.mapNotNull { item ->
+        val primaryNorm = normalizeSearchText(primaryOf(item))
+        val primaryWords = tokenizeSearchText(primaryNorm)
+        val combinedNormList = fieldsOf(item).map(::normalizeSearchText)
+        val combinedWords = combinedNormList.flatMap(::tokenizeSearchText)
+        val combinedNorm = combinedNormList.joinToString(" ")
+
+        val allWordPrefixInPrimary = requiredTokens.all { t ->
+            primaryWords.any { it.startsWith(t) }
+        }
+        val allWordPrefixInAny = requiredTokens.all { t ->
+            combinedWords.any { it.startsWith(t) }
+        }
+        val allSubstringInAny = requiredTokens.all { t ->
+            combinedNorm.contains(t)
+        }
+
+        val tier = when {
+            primaryNorm == queryNorm -> 0
+            primaryNorm.startsWith(queryNorm) -> 1
+            primaryNorm.contains(queryNorm) && allWordPrefixInPrimary -> 2
+            allWordPrefixInPrimary -> 3
+            allWordPrefixInAny -> 4
+            allSubstringInAny -> 5
+            else -> return@mapNotNull null
+        }
+        Triple(item, tier, primaryNorm.length)
+    }
+        .sortedWith(compareBy({ it.second }, { it.third }))
+        .map { it.first }
+}
+
+// Filters and ranks server search3 results client-side so OR-matching servers (e.g.
+// Ampache) only return items matching all query terms, ranked by relevance.
+internal fun filterAndRankSearchResults(
+    query: String,
+    artists: List<Artist>,
+    songs: List<Song>,
+    albums: List<Album>,
+    stopwords: Set<String> = emptySet(),
+): ApiClient.SearchResults {
+    val queryNorm = normalizeSearchText(query)
+    val allTokens = tokenizeSearchText(queryNorm).distinct()
+    if (allTokens.isEmpty()) return ApiClient.SearchResults(artists, songs, albums)
+
+    val normalizedStopwords = normalizeStopwords(stopwords)
+    val significantTokens = allTokens.filter { it !in normalizedStopwords }.ifEmpty { allTokens }
+
+    // Tier 1: match all query tokens (strict AND), ignoring word order.
+    var filteredArtists = rankSearchMatches(artists, queryNorm, allTokens, { it.name }, { listOf(it.name) })
+    var filteredSongs = rankSearchMatches(
+        songs, queryNorm, allTokens, { it.title },
+        { listOfNotNull(it.title, it.artist, it.displayArtist, it.album) },
+    )
+    var filteredAlbums = rankSearchMatches(
+        albums, queryNorm, allTokens, { it.name },
+        { listOf(it.name, it.artist) },
+    )
+
+    // Tier 2: if no bucket matched every token (e.g. query included "the" but the tag
+    // omits it), fall back to requiring all non-stopword tokens.
+    if (filteredArtists.isEmpty() && filteredSongs.isEmpty() && filteredAlbums.isEmpty() &&
+        significantTokens.size < allTokens.size
+    ) {
+        filteredArtists = rankSearchMatches(artists, queryNorm, significantTokens, { it.name }, { listOf(it.name) })
+        filteredSongs = rankSearchMatches(
+            songs, queryNorm, significantTokens, { it.title },
+            { listOfNotNull(it.title, it.artist, it.displayArtist, it.album) },
+        )
+        filteredAlbums = rankSearchMatches(
+            albums, queryNorm, significantTokens, { it.name },
+            { listOf(it.name, it.artist) },
+        )
+    }
+
+    return ApiClient.SearchResults(filteredArtists, filteredSongs, filteredAlbums)
+}

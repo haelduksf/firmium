@@ -15,6 +15,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.navigation.NavController
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.material.ButtonDefaults
@@ -28,7 +29,7 @@ import com.fossisawesome.firmium.wear.FirmiumWearApplication
 import kotlinx.coroutines.launch
 
 @Composable
-fun DownloadsScreen(app: FirmiumWearApplication) {
+fun DownloadsScreen(app: FirmiumWearApplication, navController: NavController) {
     val downloadedSongs by app.downloadManager.downloadedSongs.collectAsState(initial = emptyList())
     var totalBytes by remember { mutableLongStateOf(0L) }
     val scope = rememberCoroutineScope()
@@ -47,7 +48,10 @@ fun DownloadsScreen(app: FirmiumWearApplication) {
         items(downloadedSongs) { song ->
             Row(modifier = Modifier.fillMaxWidth()) {
                 Chip(
-                    onClick = { app.playbackController.playAt(listOf(song), 0) },
+                    onClick = {
+                        app.playbackController.playAt(listOf(song), 0)
+                        navController.navigate("nowPlaying")
+                    },
                     label = { Text(song.title, maxLines = 1, modifier = Modifier.basicMarquee()) },
                     secondaryLabel = { Text(song.displayArtist ?: song.artist, maxLines = 1, modifier = Modifier.basicMarquee()) },
                     colors = ChipDefaults.secondaryChipColors(),

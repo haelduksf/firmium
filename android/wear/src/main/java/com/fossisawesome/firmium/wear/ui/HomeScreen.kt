@@ -11,6 +11,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Watch
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
@@ -29,6 +30,8 @@ import com.fossisawesome.firmium.wear.FirmiumWearApplication
 
 @Composable
 fun HomeScreen(app: FirmiumWearApplication, navController: NavController) {
+    val playbackState by app.playbackController.state.collectAsState()
+    val currentTrack = playbackState.currentTrack
     val recentAlbums by produceState<UiState<List<Album>>>(UiState.Loading) {
         value = try {
             UiState.Success(app.api.getRecentAlbums())
@@ -39,6 +42,26 @@ fun HomeScreen(app: FirmiumWearApplication, navController: NavController) {
 
     ScalingLazyColumn(modifier = Modifier.fillMaxSize()) {
         item { ListHeader { Text("Firmium") } }
+        if (currentTrack != null) {
+            val status = if (playbackState.playbackState == "playing") "Now playing" else "Paused"
+            val artist = currentTrack.displayArtist ?: currentTrack.artist
+            item(key = "now_playing_shortcut") {
+                Chip(
+                    onClick = { navController.navigate("nowPlaying") { launchSingleTop = true } },
+                    label = { Text(currentTrack.title, maxLines = 1, modifier = Modifier.basicMarquee()) },
+                    secondaryLabel = { Text("$status · $artist", maxLines = 1, modifier = Modifier.basicMarquee()) },
+                    icon = {
+                        WatchCoverImage(
+                            url = app.authManager.safeCoverArtUrl(currentTrack.coverArt, 64),
+                            contentDescription = currentTrack.title,
+                            size = 24.dp,
+                        )
+                    },
+                    colors = ChipDefaults.primaryChipColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
         item {
             Chip(
                 onClick = { navController.navigate("artists") },

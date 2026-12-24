@@ -1,5 +1,11 @@
 package com.fossisawesome.firmium.audio
 
+import android.content.Context
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
 import com.fossisawesome.firmium.data.api.ApiClient
 import com.fossisawesome.firmium.data.api.WatchAuthManager
 import com.fossisawesome.firmium.data.download.WatchDownloadManager
@@ -36,6 +42,7 @@ data class PlayerState(
 // ListenBrainz submission (see the watch playback engine spec). Owns queue/transport/scrobble
 // logic and drives AudioPlayer.
 class WatchPlaybackController(
+    private val context: Context,
     private val audioPlayer: AudioPlayer,
     private val api: ApiClient,
     private val auth: WatchAuthManager,
@@ -48,10 +55,34 @@ class WatchPlaybackController(
     private val _state = MutableStateFlow(PlayerState())
     val state: StateFlow<PlayerState> = _state.asStateFlow()
 
+    private val _bluetoothPromptVisible = MutableStateFlow(false)
+    val bluetoothPromptVisible: StateFlow<Boolean> = _bluetoothPromptVisible.asStateFlow()
+
     private var currentPlayerId: String? = null
     private var positionJob: Job? = null
+    private var pendingPlayback: (() -> Unit)? = null
+    private var allowSpeakerOutput = false
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            if (hasSuitableAudioOutput(context)) {
+                val pending = pendingPlayback
+                pendingPlayback = null
+                _bluetoothPromptVisible.value = false
+                pending?.invoke()
+            }
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            if (!hasSuitableAudioOutput(context)) {
+                allowSpeakerOutput = false
+            }
+        }
+    }
 
     init {
+        context.getSystemService(AudioManager::class.java)
+            ?.registerAudioDeviceCallback(audioDeviceCallback, Handler(Looper.getMainLooper()))
         scope.launch {
             combine(
                 prefs.volume,
@@ -119,6 +150,17 @@ class WatchPlaybackController(
     }
 
     fun playAt(songs: List<Song>, startIndex: Int) {
+        if (!allowSpeakerOutput && !hasSuitableAudioOutput(context)) {
+            val actualIndex = startIndex.coerceIn(0, (songs.size - 1).coerceAtLeast(0))
+            _state.update { it.copy(queue = songs, queueIndex = actualIndex, playbackState = "stopped", currentPosition = 0.0) }
+            pendingPlayback = { startPlayAt(songs, startIndex) }
+            _bluetoothPromptVisible.value = true
+            return
+        }
+        startPlayAt(songs, startIndex)
+    }
+
+    private fun startPlayAt(songs: List<Song>, startIndex: Int) {
         scope.launch {
             try {
                 val rgEnabled = _state.value.replayGainEnabled
@@ -182,8 +224,36 @@ class WatchPlaybackController(
     }
 
     fun resume() {
+        if (!allowSpeakerOutput && !hasSuitableAudioOutput(context)) {
+            pendingPlayback = { startResume() }
+            _bluetoothPromptVisible.value = true
+            return
+        }
+        startResume()
+    }
+
+    private fun startResume() {
         currentPlayerId?.let { audioPlayer.resume(it) }
         scope.launch { reportPlaybackCurrent("playing") }
+    }
+
+    fun playOnSpeaker() {
+        allowSpeakerOutput = true
+        _bluetoothPromptVisible.value = false
+        val pending = pendingPlayback
+        pendingPlayback = null
+        pending?.invoke()
+    }
+
+    fun dismissBluetoothPrompt() {
+        _bluetoothPromptVisible.value = false
+        pendingPlayback = null
+    }
+
+    fun onBluetoothConnectLaunched() {
+        // Hide the dialog so backing out of Bluetooth settings doesn't trap the user;
+        // keep pendingPlayback so audioDeviceCallback starts playback once connected.
+        _bluetoothPromptVisible.value = false
     }
 
     fun togglePlayPause() {

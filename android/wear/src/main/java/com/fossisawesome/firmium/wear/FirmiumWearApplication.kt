@@ -18,6 +18,6 @@ class FirmiumWearApplication : Application() {
     val watchPreferences by lazy { WatchPreferences(this) }
     val downloadManager by lazy { WatchDownloadManager(this, authManager, watchPreferences) }
     val playbackController by lazy {
-        WatchPlaybackController(AudioPlayer(this), api, authManager, watchPreferences, downloadManager)
+        WatchPlaybackController(this, AudioPlayer(this), api, authManager, watchPreferences, downloadManager)
     }
 }
